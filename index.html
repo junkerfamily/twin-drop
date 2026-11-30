@@ -614,6 +614,8 @@
   };
   const ROUND_MS = 120000, FAST_MS = 2500, LEARN_HITS = 3, KEEP = 5;
   const FLASH_MIN = 250, FLASH_MAX = 3000;
+  const LEAD_MS = 450;      // blank beat before a flash, so it never starts while you look away
+  const PEEK_MS = 1500;     // unanswered this long after the flash: the note comes back
   const prog = { groups: 1, flash: 2000, rounds: 0, mine: true, notes: {} };
   try {
     const d = JSON.parse(localStorage.getItem('twindrop.notes'));
@@ -688,29 +690,36 @@
         // a missed or new note is worked out from its anchor; an anchor just stays on screen
         if (kind === 'help') kind = this.isAnchor(id) ? 'name' : 'step';
       }
-      this.card = { id, kind, t: 0, state: 'ask' };
+      this.card = { id, kind, t: 0, state: 'ask', lead: kind === 'flash' ? LEAD_MS : 0, peek: false };
       if (kind === 'intro') {
         this.play(id);
         this.say(this.path(id), `new note: press <b>${this.letter(id)}</b>`);
       } else if (kind === 'step') this.say(`Work it out from ${this.letter(this.anchorFor(id))}`, 'next line or space = step &nbsp;·&nbsp; line to line or space to space = skip');
+      else if (kind === 'flash') this.say('Watch the staff…');
       else this.say('Which note?');
+    }
+    reveal() { // show a flashed note again; the answer still counts, just not as a fast one
+      const c = this.card;
+      if (!c || c.kind !== 'flash' || c.state !== 'ask' || c.lead > 0 || c.peek) return;
+      c.peek = true;
+      this.say('Which note?', 'here it is again');
     }
     press(letter) {
       const c = this.card;
-      if (!c || c.state === 'good') return;
+      if (!c || c.state === 'good' || c.lead > 0) return;
       const want = this.letter(c.id), n = noteOf(c.id);
       if (c.state === 'fix' || c.kind === 'intro') { // type the right letter to move on
         if (letter !== want) return;
         if (c.kind === 'intro') { n.seen = true; saveProg(); }
-        this.play(c.id); this.good();
+        this.play(c.id); this.good(c.state === 'fix' ? 1200 : 350); // after a miss, hold the answer up a while
         return;
       }
       const ok = letter === want;
       this.asked++; this.lastId = c.id;
       if (c.kind === 'flash') {
-        n.r.push([ok ? 1 : 0, Math.round(c.t)]);
+        n.r.push([ok ? 1 : 0, Math.round(c.peek ? Math.max(c.t, FAST_MS + 1) : c.t)]);
         if (n.r.length > KEEP) n.r.shift();
-        prog.flash = Math.min(FLASH_MAX, Math.max(FLASH_MIN, prog.flash * (ok ? 0.95 : 1.2)));
+        prog.flash = Math.min(FLASH_MAX, Math.max(FLASH_MIN, prog.flash * (!ok ? 1.2 : c.peek ? 1.05 : 0.95)));
         if (ok) this.times.push(c.t);
       }
       this.play(c.id);
@@ -728,12 +737,18 @@
       }
       saveProg();
     }
-    good() { this.card.state = 'good'; this.card.t2 = 0; this.say(`<b style="color:#7ddc5a">${this.letter(this.card.id)}</b>`); }
+    good(hold = 350) { this.card.state = 'good'; this.card.t2 = 0; this.card.hold = hold; this.say(`<b style="color:#7ddc5a">${this.letter(this.card.id)}</b>`); }
     update(dt) {
       if (!this.card || this.stale) { this.stale = false; this.next(); return; } // fresh card after a pause
       const c = this.card;
+      if (c.lead > 0) {
+        c.lead -= dt;
+        if (c.lead <= 0) this.say('Which note?', 'Space shows it again');
+        return;
+      }
       c.t += dt;
-      if (c.state === 'good' && (c.t2 += dt) > 350) { this.next(); return; }
+      if (c.kind === 'flash' && c.state === 'ask' && c.t > prog.flash + PEEK_MS) this.reveal();
+      if (c.state === 'good' && (c.t2 += dt) > c.hold) { this.next(); return; }
       // reading an explanation never eats into the round
       if (c.state === 'ask' && c.kind !== 'intro') this.left -= dt;
       if (this.left <= 0) this.dead = true;
@@ -803,7 +818,8 @@
         const a = this.anchorFor(c.id);
         this.head(a, 330, '#e0962a', ink, this.letter(a));
       }
-      if (c.kind === 'flash' && c.state === 'ask' && c.t > prog.flash) return; // the flash is over
+      if (c.lead > 0) return;
+      if (c.kind === 'flash' && c.state === 'ask' && !c.peek && c.t > prog.flash) return; // the flash is over
       const color = c.state === 'good' ? '#5fbf3e' : c.state === 'fix' ? '#e2536b' : shown ? '#6f9bd8' : ink;
       this.head(c.id, 430, color, ink, shown ? this.letter(c.id) : '');
     }
@@ -841,7 +857,7 @@
     music: 'name the note<br>before it lands<br><br>miss = −10, jolt,<br>keys lock ½ s<br><br>5 in a row = ×2<br>(max ×4)<br><br>only the outlined<br>card under the<br>falling note peels<br><br>right ⇧ = right well<br>T letters · P pause',
   };
   const OVKEYS = {
-    learn: '<strong>A–G</strong> name the note &nbsp;·&nbsp; <strong>P</strong> pause &nbsp;·&nbsp; <strong>Esc</strong> finish early',
+    learn: '<strong>A–G</strong> name the note &nbsp;·&nbsp; <strong>Space</strong> show again &nbsp;·&nbsp; <strong>P</strong> pause &nbsp;·&nbsp; <strong>Esc</strong> finish early',
     blocks: '<strong>A S D F</strong> left well &nbsp;·&nbsp; <strong>J K L ;</strong> right well',
     music: '<strong>A–G</strong> name the note &nbsp;·&nbsp; hold <strong>right ⇧</strong> for the right well<br><strong>◀ ▶</strong> pick a column &nbsp;·&nbsp; <strong>▼</strong> sink faster<br><strong>T</strong> letters on the notes',
   };
@@ -934,6 +950,7 @@
       e.preventDefault();
       if (!game.running) start();
       else if (game.paused) { game.paused = false; $('overlay').classList.add('hidden'); }
+      else if (game.mode === 'learn') trainer.reveal();
       return;
     }
     const MODES = ['blocks', 'music', 'learn'];
