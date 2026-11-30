@@ -77,6 +77,17 @@
     background: rgba(12, 13, 19, .78); border-radius: 8px; text-align: center;
   }
   .overlay.hidden { display: none; }
+  .learn { display: none; width: 760px; height: 640px; flex-direction: column; align-items: center; gap: 10px; }
+  .stage.learning .learn { display: flex; }
+  .stage.learning .side, .stage.learning .hud { display: none; }
+  .stage.learning .overlay { background: none; align-items: flex-end; }
+  .learn .row { display: flex; width: 100%; justify-content: space-between; color: var(--dim); font-size: 13px; }
+  .learn .row b { color: var(--text); font-weight: normal; }
+  .learn canvas { border-radius: 8px; background: #f6efdc; display: block; }
+  .learn.idle canvas { background: var(--well); }
+  .learn.idle .msg, .learn.idle .keys { visibility: hidden; }
+  .learn .msg { min-height: 76px; text-align: center; font-size: 17px; }
+  .learn .msg small { display: block; color: var(--dim); font-size: 13px; }
   .overlay .box { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 26px 34px; }
   .overlay h2 { margin: 0 0 8px; color: var(--accent); letter-spacing: 2px; }
   .overlay p { margin: 6px 0; color: var(--dim); }
@@ -111,6 +122,13 @@
     <div class="keys" id="keysR"></div>
   </div>
 
+  <div class="learn idle" id="learn">
+    <div class="row"><span>TIME <b id="lnTime"></b></span><span>RIGHT <b id="lnRight"></b></span><span>FLASH <b id="lnFlash"></b></span><span>SOLID NOTES <b id="lnSolid"></b></span></div>
+    <canvas id="lnStaff" width="760" height="380"></canvas>
+    <div class="msg" id="lnMsg"></div>
+    <div class="keys" id="keysN"></div>
+  </div>
+
   <div class="overlay" id="overlay">
     <div class="box">
       <h2 id="ovTitle">TWIN DROP</h2>
@@ -118,6 +136,7 @@
       <div class="modes">
         <button id="modeBlocks" tabindex="-1"><b>1</b> Blocks</button>
         <button id="modeMusic" tabindex="-1"><b>2</b> Music</button>
+        <button id="modeLearn" tabindex="-1"><b>3</b> Learn notes</button>
       </div>
       <p id="ovKeys"></p>
       <p>Press <strong>Space</strong> to <span id="ovAction">start</span></p>
@@ -155,7 +174,8 @@
   };
 
   const game = { mode: 'blocks', running: false, paused: false, over: false, score: 0, lines: 0, level: 1, streak: 0, hits: 0, presses: 0 };
-  const bestKey = () => game.mode === 'music' ? 'twindrop.best.music' : 'twindrop.best';
+  // "my notes" games are easier, so they keep their own best score
+  const bestKey = () => game.mode !== 'music' ? 'twindrop.best' : mineOn() ? 'twindrop.best.music.mine' : 'twindrop.best.music';
   const best = () => { try { return +localStorage.getItem(bestKey()) || 0; } catch { return 0; } };
   const interval = () => Math.max(110, 760 - (game.level - 1) * 65);
 
@@ -423,8 +443,10 @@
       if (!free.length) { this.die(); return; }
       const wide = game.level >= 3; // ledger-line notes join in at level 3
       const lo = wide ? -2 : 0, hi = wide ? 10 : 8;
+      let pool = Array.from({ length: hi - lo + 1 }, (_, i) => lo + i);
+      if (mineOn()) pool = unlockedIds().filter(id => id[0] === (this.clef === 'treble' ? 'T' : 'B')).map(id => +id.slice(1));
       let step;
-      do { step = lo + Math.floor(Math.random() * (hi - lo + 1)); } while (step === this.lastStep);
+      do { step = pool[Math.floor(Math.random() * pool.length)]; } while (step === this.lastStep);
       this.lastStep = step;
       this.piece = { col: free[Math.floor(Math.random() * free.length)], y: 0, age: 0, step };
       this.aimCol = this.piece.col;
@@ -571,6 +593,222 @@
     }
   }
 
+
+  // ---------------- note trainer ----------------
+  // A note id is clef + staff step: 'T2' is treble G, 'B6' is bass F. The two staffs mirror each
+  // other around middle C (T step s <-> B step 8 - s), so notes unlock in mirrored pairs.
+  const GROUPS = [
+    ['T-2', 'B10', 'T2', 'B6'], ['T5', 'B3'],
+    ['T1', 'B7'], ['T3', 'B5'], ['T4', 'B4'], ['T6', 'B2'], ['T-1', 'B9'],
+    ['T0', 'B8'], ['T7', 'B1'], ['T8', 'B0'], ['T9', 'B-1'], ['T10', 'B-2'],
+  ];
+  const ALL_IDS = GROUPS.flat();
+  const ANCHORS = { T: [-2, 2, 5], B: [10, 6, 3] };
+  const ANCHOR_HINT = {
+    'T-2': 'Middle C hangs on its own little line, just below the treble staff.',
+    'B10': 'The same middle C, on its own little line just above the bass staff.',
+    'T2': 'The curl of the treble clef wraps around the G line.',
+    'B6': 'The two dots of the bass clef sit on either side of the F line.',
+    'T5': 'High C: second space from the top of the treble staff.',
+    'B3': 'Low C: second space from the bottom of the bass staff, a mirror of high C.',
+  };
+  const ROUND_MS = 120000, FAST_MS = 2500, LEARN_HITS = 3, KEEP = 5;
+  const FLASH_MIN = 250, FLASH_MAX = 3000;
+  const prog = { groups: 1, flash: 2000, rounds: 0, mine: true, notes: {} };
+  try {
+    const d = JSON.parse(localStorage.getItem('twindrop.notes'));
+    if (d && typeof d === 'object') {
+      const num = (v, lo, hi, dflt) => Number.isFinite(v) ? Math.min(hi, Math.max(lo, v)) : dflt;
+      prog.groups = Math.floor(num(d.groups, 1, GROUPS.length, 1));
+      prog.flash = num(d.flash, FLASH_MIN, FLASH_MAX, 2000);
+      prog.rounds = num(d.rounds, 0, 1e6, 0);
+      prog.mine = d.mine !== false;
+      for (const id of ALL_IDS) {
+        const n = d.notes && d.notes[id];
+        if (n && Array.isArray(n.r)) prog.notes[id] = { n: num(n.n, 0, 1e6, 0), seen: !!n.seen, r: n.r.filter(Array.isArray).slice(-KEEP) };
+      }
+    }
+  } catch {}
+  const saveProg = () => { try { localStorage.setItem('twindrop.notes', JSON.stringify(prog)); } catch {} };
+  const unlockedIds = () => GROUPS.slice(0, prog.groups).flat();
+  // only offered once a training round has been played, so Music is unchanged for everyone else
+  function mineOn() { return prog.rounds > 0 && prog.mine; }
+  const noteOf = id => prog.notes[id] || (prog.notes[id] = { n: 0, seen: false, r: [] });
+  const median = a => a.length ? a.slice().sort((x, y) => x - y)[Math.floor((a.length - 1) / 2)] : 0;
+  const grade = id => { // new | shaky | slow | solid
+    const r = noteOf(id).r, good = r.filter(x => x[0]);
+    if (r.length < KEEP) return r.length && good.length < r.length - 1 ? 'shaky' : 'new';
+    if (good.length < KEEP - 1) return 'shaky';
+    return median(good.map(x => x[1])) <= FAST_MS ? 'solid' : 'slow';
+  };
+  const GRADE_COLOR = { locked: '#3a3e52', new: '#6f9bd8', shaky: '#e2536b', slow: '#ffb84a', solid: '#7ddc5a' };
+
+  class Trainer {
+    constructor(canvas) { this.canvas = canvas; this.ctx = canvas.getContext('2d'); this.dead = false; this.reset(); }
+    reset() {
+      this.dead = false; this.left = ROUND_MS; this.right = 0; this.asked = 0; this.times = [];
+      this.redo = []; this.lastId = null; this.card = null; this.stale = false; this.opened = 0;
+    }
+    well(id) { return musicWells[id[0] === 'B' ? 0 : 1]; }
+    letter(id) { return this.well(id).letterOf(+id.slice(1)); }
+    play(id) { tone(this.well(id).pitch(+id.slice(1))); }
+    isAnchor(id) { return id in ANCHOR_HINT; }
+    anchorFor(id) {
+      const s = +id.slice(1), list = ANCHORS[id[0]];
+      return id[0] + list.reduce((a, b) => Math.abs(b - s) < Math.abs(a - s) ? b : a);
+    }
+    path(id) { // "G, up a skip, B"
+      if (this.isAnchor(id)) return ANCHOR_HINT[id];
+      const a = this.anchorFor(id), s = +id.slice(1), dir = s > +a.slice(1) ? 1 : -1;
+      let at = +a.slice(1), out = this.letter(a);
+      while (at !== s) {
+        const hop = Math.min(2, Math.abs(s - at));
+        at += dir * hop;
+        out += `, ${dir > 0 ? 'up' : 'down'} a ${hop === 2 ? 'skip' : 'step'}, ${this.letter(id[0] + at)}`;
+      }
+      return out;
+    }
+    say(main, sub = '') { $('lnMsg').innerHTML = main + (sub ? `<small>${sub}</small>` : ''); }
+    next() {
+      const ids = unlockedIds();
+      const fresh = ids.find(id => !noteOf(id).seen);
+      let id, kind;
+      if (fresh) { id = fresh; kind = 'intro'; }
+      else {
+        const due = this.redo.findIndex(x => x.at <= this.asked && x.id !== this.lastId);
+        if (due >= 0) { id = this.redo.splice(due, 1)[0].id; kind = 'help'; }
+        else {
+          const pool = ids.filter(x => x !== this.lastId);
+          const w = pool.map(x => ({ solid: 1, slow: 3, new: 4, shaky: 6 })[grade(x)]);
+          let roll = Math.random() * w.reduce((a, b) => a + b, 0), i = 0;
+          while (i < pool.length - 1 && (roll -= w[i]) >= 0) i++;
+          id = pool[i];
+          kind = noteOf(id).n < LEARN_HITS ? 'help' : 'flash';
+        }
+        // a missed or new note is worked out from its anchor; an anchor just stays on screen
+        if (kind === 'help') kind = this.isAnchor(id) ? 'name' : 'step';
+      }
+      this.card = { id, kind, t: 0, state: 'ask' };
+      if (kind === 'intro') {
+        this.play(id);
+        this.say(this.path(id), `new note: press <b>${this.letter(id)}</b>`);
+      } else if (kind === 'step') this.say(`Work it out from ${this.letter(this.anchorFor(id))}`, 'next line or space = step &nbsp;·&nbsp; line to line or space to space = skip');
+      else this.say('Which note?');
+    }
+    press(letter) {
+      const c = this.card;
+      if (!c || c.state === 'good') return;
+      const want = this.letter(c.id), n = noteOf(c.id);
+      if (c.state === 'fix' || c.kind === 'intro') { // type the right letter to move on
+        if (letter !== want) return;
+        if (c.kind === 'intro') { n.seen = true; saveProg(); }
+        this.play(c.id); this.good();
+        return;
+      }
+      const ok = letter === want;
+      this.asked++; this.lastId = c.id;
+      if (c.kind === 'flash') {
+        n.r.push([ok ? 1 : 0, Math.round(c.t)]);
+        if (n.r.length > KEEP) n.r.shift();
+        prog.flash = Math.min(FLASH_MAX, Math.max(FLASH_MIN, prog.flash * (ok ? 0.95 : 1.2)));
+        if (ok) this.times.push(c.t);
+      }
+      this.play(c.id);
+      if (ok) {
+        this.right++; n.n++;
+        this.good();
+        if (prog.groups < GROUPS.length && unlockedIds().every(id => grade(id) === 'solid')) {
+          this.opened += GROUPS[prog.groups].length;
+          prog.groups++;
+        }
+      } else {
+        this.redo.push({ id: c.id, at: this.asked + 3 });
+        c.state = 'fix'; c.wrong = letter;
+        this.say(`That was <b>${want}</b>: ${this.path(c.id)}`, `press <b>${want}</b> to go on`);
+      }
+      saveProg();
+    }
+    good() { this.card.state = 'good'; this.card.t2 = 0; this.say(`<b style="color:#7ddc5a">${this.letter(this.card.id)}</b>`); }
+    update(dt) {
+      if (!this.card || this.stale) { this.stale = false; this.next(); return; } // fresh card after a pause
+      const c = this.card;
+      c.t += dt;
+      if (c.state === 'good' && (c.t2 += dt) > 350) { this.next(); return; }
+      // reading an explanation never eats into the round
+      if (c.state === 'ask' && c.kind !== 'intro') this.left -= dt;
+      if (this.left <= 0) this.dead = true;
+    }
+    // --- drawing ---
+    y(id) { const s = +id.slice(1); return id[0] === 'T' ? 140 - s * 10 : 320 - s * 10; }
+    staffs(ink) {
+      const ctx = this.ctx;
+      ctx.strokeStyle = ctx.fillStyle = ink; ctx.lineWidth = 1.4;
+      ctx.beginPath();
+      for (const bottom of [140, 320])
+        for (let i = 0; i < 5; i++) { ctx.moveTo(30, bottom - i * 20); ctx.lineTo(730, bottom - i * 20); }
+      ctx.moveTo(30, 60); ctx.lineTo(30, 320);
+      ctx.stroke();
+      ctx.textAlign = 'left'; ctx.textBaseline = 'alphabetic';
+      ctx.font = '175px "Apple Symbols", "Noto Music", serif';
+      ctx.fillText('\u{1D11E}', 36, 167);
+      ctx.font = '78px "Apple Symbols", "Noto Music", serif';
+      ctx.fillText('\u{1D122}', 40, 297);
+    }
+    head(id, x, color, ink, letter, r = 12) {
+      const ctx = this.ctx, y = this.y(id), s = +id.slice(1);
+      if (s <= -2 || s >= 10) {
+        const ly = id[0] === 'T' ? (s < 0 ? 160 : 40) : (s < 0 ? 340 : 220);
+        ctx.strokeStyle = ink; ctx.lineWidth = 1.6;
+        ctx.beginPath(); ctx.moveTo(x - r * 1.6, ly); ctx.lineTo(x + r * 1.6, ly); ctx.stroke();
+      }
+      ctx.fillStyle = color;
+      ctx.beginPath(); ctx.ellipse(x, y, r, r * 0.78, 0, 0, Math.PI * 2); ctx.fill();
+      if (letter) {
+        ctx.fillStyle = '#12131a'; ctx.font = `bold ${Math.round(r * 1.15)}px ui-monospace, Menlo, monospace`;
+        ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+        ctx.fillText(letter, x, y + 1);
+      }
+    }
+    map() {
+      this.staffs('#6a6e86');
+      const order = ALL_IDS.slice().sort((a, b) => this.well(a).bottomIdx + +a.slice(1) - this.well(b).bottomIdx - +b.slice(1) || (a < b ? -1 : 1));
+      const open = new Set(unlockedIds());
+      order.forEach((id, i) => {
+        const on = open.has(id);
+        this.head(id, 130 + i * 23.5, GRADE_COLOR[on ? grade(id) : 'locked'], '#6a6e86', on ? this.letter(id) : '', 10);
+      });
+      const ctx = this.ctx;
+      ctx.font = '12px ui-monospace, Menlo, monospace'; ctx.textAlign = 'left'; ctx.textBaseline = 'middle';
+      [['locked', 'locked'], ['new', 'learning'], ['shaky', 'missing it'], ['slow', 'right, slow'], ['solid', 'solid']].forEach(([k, t], i) => {
+        ctx.fillStyle = GRADE_COLOR[k]; ctx.fillRect(120 + i * 124, 12, 10, 10);
+        ctx.fillStyle = '#8a8ea6'; ctx.fillText(t, 136 + i * 124, 18);
+      });
+    }
+    render() {
+      const ctx = this.ctx, idle = !game.running || game.paused;
+      if (game.running && game.paused) this.stale = true;
+      $('learn').classList.toggle('idle', idle);
+      ctx.clearRect(0, 0, 760, 380);
+      $('lnTime').textContent = Math.ceil(Math.max(0, this.left) / 1000) + 's';
+      $('lnRight').textContent = `${this.right}/${this.asked}`;
+      $('lnFlash').textContent = (prog.flash / 1000).toFixed(2) + 's';
+      $('lnSolid').textContent = `${unlockedIds().filter(id => grade(id) === 'solid').length}/${ALL_IDS.length}`;
+      if (idle) { this.map(); return; }
+      const ink = '#1b1d28';
+      this.staffs(ink);
+      const c = this.card;
+      if (!c) return;
+      const shown = c.state !== 'ask' || c.kind === 'intro';
+      if ((c.kind === 'step' || c.state === 'fix' || c.kind === 'intro') && !this.isAnchor(c.id)) {
+        const a = this.anchorFor(c.id);
+        this.head(a, 330, '#e0962a', ink, this.letter(a));
+      }
+      if (c.kind === 'flash' && c.state === 'ask' && c.t > prog.flash) return; // the flash is over
+      const color = c.state === 'good' ? '#5fbf3e' : c.state === 'fix' ? '#e2536b' : shown ? '#6f9bd8' : ink;
+      this.head(c.id, 430, color, ink, shown ? this.letter(c.id) : '');
+    }
+  }
+
   const $ = id => document.getElementById(id);
   const blockWells = [
     new Well($('wellL'), $('nextL'), $('sideL'), { KeyA: 'left', KeyS: 'rot', KeyD: 'right', KeyF: 'drop' }),
@@ -580,6 +818,7 @@
     new MusicWell($('wellL'), $('sideL'), 'bass'),
     new MusicWell($('wellR'), $('sideR'), 'treble'),
   ];
+  const trainer = new Trainer($('lnStaff'));
   let wells = blockWells;
   let shiftR = false; // right Shift held: music input goes to the right well
   let keyEls = {};
@@ -595,33 +834,45 @@
       key('ShiftRight', '⇧', 'hold', 'wide') + key('ArrowLeft', '◀', 'move') + key('ArrowDown', '▼', 'sink') + key('ArrowRight', '▶', 'move'),
     ],
   };
+  KEYS.learn = ['', ''];
   const HELP = {
+    learn: '',
     blocks: 'hold rotate, or<br>hold F / ;<br>= fast drop<br><br>hold left + tap rotate<br>= rotate the other way<br><br>P pause',
-    music: 'name the note<br>before it lands<br><br>miss = −10, jolt,<br>keys lock ½ s<br><br>5 in a row = ×2<br>(max ×4)<br><br>only the outlined<br>card under the<br>falling note peels<br><br>right ⇧ = right well<br>T training · P pause',
+    music: 'name the note<br>before it lands<br><br>miss = −10, jolt,<br>keys lock ½ s<br><br>5 in a row = ×2<br>(max ×4)<br><br>only the outlined<br>card under the<br>falling note peels<br><br>right ⇧ = right well<br>T letters · P pause',
   };
   const OVKEYS = {
+    learn: '<strong>A–G</strong> name the note &nbsp;·&nbsp; <strong>P</strong> pause &nbsp;·&nbsp; <strong>Esc</strong> finish early',
     blocks: '<strong>A S D F</strong> left well &nbsp;·&nbsp; <strong>J K L ;</strong> right well',
-    music: '<strong>A–G</strong> name the note &nbsp;·&nbsp; hold <strong>right ⇧</strong> for the right well<br><strong>◀ ▶</strong> pick a column &nbsp;·&nbsp; <strong>▼</strong> sink faster<br><strong>T</strong> training mode (letters on the notes)',
+    music: '<strong>A–G</strong> name the note &nbsp;·&nbsp; hold <strong>right ⇧</strong> for the right well<br><strong>◀ ▶</strong> pick a column &nbsp;·&nbsp; <strong>▼</strong> sink faster<br><strong>T</strong> letters on the notes',
   };
   const OVMSG = {
+    learn: 'Learn a few anchor notes, then read the rest by steps and skips. Two-minute rounds.',
     blocks: "Two wells. One brain. Either one tops out, it's over.",
     music: 'Bass on the left, treble on the right. Name each note before it lands.',
   };
 
+  function showMine() {
+    const m = game.mode;
+    $('ovKeys').innerHTML = OVKEYS[m] + (m === 'music' && prog.rounds
+      ? `<br><strong>U</strong> notes: ${prog.mine ? 'only the ones you have unlocked' : 'all of them'}` : '');
+  }
   function setMode(m) {
     game.mode = m;
     try { localStorage.setItem('twindrop.mode', m); } catch {}
-    wells = m === 'music' ? musicWells : blockWells;
+    wells = m === 'learn' ? [trainer] : m === 'music' ? musicWells : blockWells;
     document.querySelector('.stage').classList.toggle('music', m === 'music');
     $('keysL').className = $('keysR').className = 'keys' + (m === 'music' ? ' sm' : '');
+    document.querySelector('.stage').classList.toggle('learning', m === 'learn');
+    $('keysN').innerHTML = m === 'learn' ? 'ABCDEFG'.split('').map(l => key('Key' + l, l, 'note')).join('') : '';
     $('keysL').innerHTML = KEYS[m][0]; $('keysR').innerHTML = KEYS[m][1];
     keyEls = {};
     document.querySelectorAll('.key').forEach(el => keyEls[el.dataset.code] = el);
     $('help').innerHTML = HELP[m];
-    $('ovKeys').innerHTML = OVKEYS[m];
+    showMine();
     $('linesLabel').textContent = m === 'music' ? 'NOTES' : 'LINES';
     $('modeBlocks').classList.toggle('sel', m === 'blocks');
     $('modeMusic').classList.toggle('sel', m === 'music');
+    $('modeLearn').classList.toggle('sel', m === 'learn');
     $('wellL').width = $('wellR').width = 280; // resets the canvas state, same size for both modes
     wells.forEach(w => w.reset(0));
     if (!game.running) {
@@ -639,12 +890,20 @@
   function start() {
     Object.assign(game, { running: true, paused: false, over: false, score: 0, lines: 0, level: 1, streak: 0, hits: 0, presses: 0 });
     wells[0].reset(0);
-    wells[1].reset(interval() / 2); // stagger the two wells so they don't tick in unison
+    if (wells[1]) wells[1].reset(interval() / 2); // stagger the two wells so they don't tick in unison
     shiftR = false;
     $('overlay').classList.add('hidden');
   }
   function end() {
     game.running = false; game.over = true;
+    if (game.mode === 'learn') {
+      const t = trainer;
+      if (t.asked) { prog.rounds++; saveProg(); }
+      showOverlay('ROUND DONE', t.asked
+        ? `${t.right} of ${t.asked} right` + (t.times.length ? `, about ${(median(t.times) / 1000).toFixed(1)}s each` : '') + (t.opened ? `. ${t.opened} new notes unlocked!` : '.')
+        : 'No notes answered.', 'play again');
+      return;
+    }
     if (game.score > best()) { try { localStorage.setItem(bestKey(), game.score); } catch {} }
     const which = wells[0].dead && wells[1].dead ? 'Both wells' : wells[0].dead ? 'Left well' : 'Right well';
     const tail = game.mode === 'music'
@@ -677,11 +936,17 @@
       else if (game.paused) { game.paused = false; $('overlay').classList.add('hidden'); }
       return;
     }
-    if (!game.running && (e.code === 'Digit1' || e.code === 'Digit2' || e.code === 'Tab')) {
+    const MODES = ['blocks', 'music', 'learn'];
+    if (!game.running && (/^Digit[123]$/.test(e.code) || e.code === 'Tab')) {
       e.preventDefault();
-      setMode(e.code === 'Digit1' ? 'blocks' : e.code === 'Digit2' ? 'music' : game.mode === 'music' ? 'blocks' : 'music');
+      setMode(e.code === 'Tab' ? MODES[(MODES.indexOf(game.mode) + 1) % 3] : MODES[e.code.slice(5) - 1]);
       return;
     }
+    if (!game.running && game.mode === 'music' && e.code === 'KeyU' && prog.rounds) {
+      prog.mine = !prog.mine; saveProg(); setMode('music');
+      return;
+    }
+    if (game.mode === 'learn' && e.code === 'Escape' && game.running) { game.paused = false; end(); return; }
     if (e.code === 'KeyP' && game.running) {
       game.paused = !game.paused;
       if (game.paused) showOverlay('PAUSED', 'Take a breath.', 'resume');
@@ -691,6 +956,12 @@
     if (game.mode === 'music' && e.code === 'KeyT') {
       e.preventDefault();
       if (!e.repeat) { training = !training; document.querySelector('.stage').classList.toggle('training', training); }
+      return;
+    }
+    if (game.mode === 'learn') {
+      if (!(e.code in NOTE_CODES)) return;
+      keyEls[e.code]?.classList.add('on');
+      if (!e.repeat && game.running && !game.paused) trainer.press(NOTE_CODES[e.code]);
       return;
     }
     if (game.mode === 'music') { musicKey(e, true); return; }
@@ -704,6 +975,7 @@
     }
   });
   addEventListener('keyup', e => {
+    if (game.mode === 'learn') { keyEls[e.code]?.classList.remove('on'); return; }
     if (game.mode === 'music') { musicKey(e, false); return; }
     for (const w of wells) {
       const action = w.keys[e.code];
@@ -726,12 +998,12 @@
   addEventListener('resize', fit); fit();
 
   const pick = m => e => { e.preventDefault(); if (!game.running) setMode(m); };
-  for (const [id, m] of [['modeBlocks', 'blocks'], ['modeMusic', 'music']]) {
+  for (const [id, m] of [['modeBlocks', 'blocks'], ['modeMusic', 'music'], ['modeLearn', 'learn']]) {
     $(id).addEventListener('mousedown', e => e.preventDefault()); // keep focus off buttons so Space still starts
     $(id).addEventListener('click', pick(m));
   }
   let saved = 'blocks';
-  try { saved = localStorage.getItem('twindrop.mode') === 'music' ? 'music' : 'blocks'; } catch {}
+  try { const m = localStorage.getItem('twindrop.mode'); if (m === 'music' || m === 'learn') saved = m; } catch {}
   setMode(saved);
 
   let last = performance.now();
