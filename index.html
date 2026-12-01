@@ -77,7 +77,7 @@
     background: rgba(12, 13, 19, .78); border-radius: 8px; text-align: center;
   }
   .overlay.hidden { display: none; }
-  .learn { display: none; width: 760px; height: 640px; flex-direction: column; align-items: center; gap: 10px; }
+  .learn { display: none; width: 760px; height: 720px; flex-direction: column; align-items: center; gap: 10px; }
   .stage.learning .learn { display: flex; }
   .stage.learning .side, .stage.learning .hud { display: none; }
   .stage.learning .overlay { background: none; align-items: flex-end; }
@@ -123,7 +123,7 @@
   </div>
 
   <div class="learn idle" id="learn">
-    <div class="row"><span>TIME <b id="lnTime"></b></span><span>RIGHT <b id="lnRight"></b></span><span>FLASH <b id="lnFlash"></b></span><span>SOLID NOTES <b id="lnSolid"></b></span></div>
+    <div class="row"><span>TIME <b id="lnTime"></b></span><span>RIGHT <b id="lnRight"></b></span><span>FLASH <b id="lnFlash"></b></span><span>GROUPS <b id="lnGroup"></b></span><span>TREBLE <b id="lnTreble"></b></span><span>BASS <b id="lnBass"></b></span><span>SOLID <b id="lnSolid"></b></span></div>
     <canvas id="lnStaff" width="760" height="380"></canvas>
     <div class="msg" id="lnMsg"></div>
     <div class="keys" id="keysN"></div>
@@ -616,7 +616,14 @@
   const FLASH_MIN = 250, FLASH_MAX = 3000;
   const LEAD_MS = 450;      // blank beat before a flash, so it never starts while you look away
   const PEEK_MS = 1500;     // unanswered this long after the flash: the note comes back
-  const prog = { groups: 1, flash: 2000, rounds: 0, mine: true, notes: {} };
+  // color hints fade out: a new note is colored, then starts black and gains its color late, then
+  // is plain black. Only plain black flashes count toward solid, the speed tiers and unlocking.
+  const NOTE_COLOR = { C: '#e5383b', D: '#f3801f', E: '#e0b800', F: '#2f9e44', G: '#12a5bd', A: '#3b5bdb', B: '#a23bbd' };
+  const LATE_MS = 1500, LATE_BEATS = 3, LATE_MAX = 8; // beat the color 3 times, or just get 8 right
+  const TINT_TEST = 1 / 8; // share of flashes of known notes shown in color, to compare speeds
+  // groups: melodies of 2-4 notes from one clef, flashed together and typed in order
+  const GROUP_MAX = 4, GROUP_NOTE_MS = 1500, GROUP_NEED = 5, GROUP_OF = 6, GROUP_POOL = 3, GROUP_FLOOR = 300;
+  const prog = { groups: 1, flash: 2000, rounds: 0, mine: true, notes: {}, gsize: 2, gflash: { 2: 2000, 3: 2500, 4: 3000 }, gr: [], hints: true, hist: [] };
   try {
     const d = JSON.parse(localStorage.getItem('twindrop.notes'));
     if (d && typeof d === 'object') {
@@ -625,9 +632,15 @@
       prog.flash = num(d.flash, FLASH_MIN, FLASH_MAX, 2000);
       prog.rounds = num(d.rounds, 0, 1e6, 0);
       prog.mine = d.mine !== false;
+      prog.hints = d.hints !== false;
+      if (Array.isArray(d.hist)) prog.hist = d.hist.filter(h => h && Number.isFinite(h.b) && Number.isFinite(h.c)).slice(-60);
+      prog.gsize = Math.floor(num(d.gsize, 2, GROUP_MAX, 2));
+      for (const k of [2, 3, 4]) prog.gflash[k] = num(d.gflash && d.gflash[k], GROUP_FLOOR, 4000, prog.gflash[k]);
+      if (Array.isArray(d.gr)) prog.gr = d.gr.filter(x => x === 0 || x === 1).slice(-GROUP_OF);
       for (const id of ALL_IDS) {
         const n = d.notes && d.notes[id];
-        if (n && Array.isArray(n.r)) prog.notes[id] = { n: num(n.n, 0, 1e6, 0), seen: !!n.seen, r: n.r.filter(Array.isArray).slice(-KEEP) };
+        if (n && Array.isArray(n.r)) prog.notes[id] = { n: num(n.n, 0, 1e6, 0), seen: !!n.seen, r: n.r.filter(Array.isArray).slice(-KEEP),
+          b: num(n.b, 0, LATE_BEATS, n.r.length ? LATE_BEATS : 0), late: num(n.late, 0, 1e6, 0) }; // notes already flashed stay black
       }
     }
   } catch {}
@@ -635,20 +648,26 @@
   const unlockedIds = () => GROUPS.slice(0, prog.groups).flat();
   // only offered once a training round has been played, so Music is unchanged for everyone else
   function mineOn() { return prog.rounds > 0 && prog.mine; }
-  const noteOf = id => prog.notes[id] || (prog.notes[id] = { n: 0, seen: false, r: [] });
+  const noteOf = id => prog.notes[id] || (prog.notes[id] = { n: 0, seen: false, r: [], b: 0, late: 0 });
   const median = a => a.length ? a.slice().sort((x, y) => x - y)[Math.floor((a.length - 1) / 2)] : 0;
-  const grade = id => { // new | shaky | slow | solid
+  const TIERS = [[700, 'fluent'], [1000, 'fast'], [1500, 'quick'], [FAST_MS, 'solid']];
+  const grade = id => { // new | shaky | slow, then solid | quick | fast | fluent
     const r = noteOf(id).r, good = r.filter(x => x[0]);
     if (r.length < KEEP) return r.length && good.length < r.length - 1 ? 'shaky' : 'new';
     if (good.length < KEEP - 1) return 'shaky';
-    return median(good.map(x => x[1])) <= FAST_MS ? 'solid' : 'slow';
+    const ms = median(good.map(x => x[1]));
+    return (TIERS.find(t => ms <= t[0]) || [0, 'slow'])[1];
   };
-  const GRADE_COLOR = { locked: '#3a3e52', new: '#6f9bd8', shaky: '#e2536b', slow: '#ffb84a', solid: '#7ddc5a' };
+  const isSolid = id => TIERS.some(t => t[1] === grade(id));
+  const clefMs = clef => median(unlockedIds().filter(id => id[0] === clef).flatMap(id => noteOf(id).r.filter(x => x[0]).map(x => x[1])));
+  const secs = ms => ms ? (ms / 1000).toFixed(1) + 's' : '–';
+  const GRADE_COLOR = { locked: '#3a3e52', new: '#9aa0b8', shaky: '#e2536b', slow: '#ffb84a', solid: '#7ddc5a', quick: '#35c9b5', fast: '#b58cff', fluent: '#ffffff' };
 
   class Trainer {
     constructor(canvas) { this.canvas = canvas; this.ctx = canvas.getContext('2d'); this.dead = false; this.reset(); }
     reset() {
-      this.dead = false; this.left = ROUND_MS; this.right = 0; this.asked = 0; this.times = [];
+      this.dead = false; this.left = ROUND_MS; this.right = 0; this.asked = 0; this.times = { T: [], B: [] }; this.gtimes = []; this.grown = false;
+      this.black = []; this.tinted = [];
       this.redo = []; this.lastId = null; this.card = null; this.stale = false; this.opened = 0;
     }
     well(id) { return musicWells[id[0] === 'B' ? 0 : 1]; }
@@ -671,42 +690,64 @@
       return out;
     }
     say(main, sub = '') { $('lnMsg').innerHTML = main + (sub ? `<small>${sub}</small>` : ''); }
+    makeGroup() { // a short melody: one clef, only solid notes, each within a 5th of the last
+      const pools = ['T', 'B'].map(k => unlockedIds().filter(id => id[0] === k && isSolid(id))).filter(p => p.length >= GROUP_POOL);
+      if (!pools.length) return null;
+      const any = a => a[Math.floor(Math.random() * a.length)];
+      const pool = any(pools), out = [any(pool)];
+      while (out.length < prog.gsize) {
+        const last = out[out.length - 1], rest = pool.filter(x => x !== last);
+        const near = rest.filter(x => Math.abs(x.slice(1) - last.slice(1)) <= 4);
+        out.push(any(near.length ? near : rest));
+      }
+      return out;
+    }
+    flashMs(c) { return c.kind === 'group' ? prog.gflash[c.ids.length] : prog.flash; }
+    typed(c) { return c.ids.map((id, i) => i < c.pos ? this.letter(id) : '_').join(' '); }
+    ask(c, sub) { this.say(c.kind === 'group' ? `Which notes? &nbsp;<b>${this.typed(c)}</b>` : 'Which note?', sub); }
     next() {
       const ids = unlockedIds();
       const fresh = ids.find(id => !noteOf(id).seen);
-      let id, kind;
+      let id, kind, group = null;
       if (fresh) { id = fresh; kind = 'intro'; }
       else {
         const due = this.redo.findIndex(x => x.at <= this.asked && x.id !== this.lastId);
         if (due >= 0) { id = this.redo.splice(due, 1)[0].id; kind = 'help'; }
-        else {
+        // more groups once single notes come quickly
+        else if (Math.random() < (Math.max(clefMs('T'), clefMs('B')) <= 1200 ? 0.45 : 0.25) && (group = this.makeGroup())) {
+          id = group[0]; kind = 'group';
+        } else {
           const pool = ids.filter(x => x !== this.lastId);
-          const w = pool.map(x => ({ solid: 1, slow: 3, new: 4, shaky: 6 })[grade(x)]);
+          const w = pool.map(x => ({ fluent: 1, fast: 1.3, quick: 1.6, solid: 2, slow: 3, new: 4, shaky: 6 })[grade(x)]);
           let roll = Math.random() * w.reduce((a, b) => a + b, 0), i = 0;
           while (i < pool.length - 1 && (roll -= w[i]) >= 0) i++;
           id = pool[i];
-          kind = noteOf(id).n < LEARN_HITS ? 'help' : 'flash';
+          const n = noteOf(id);
+          kind = n.n < LEARN_HITS ? 'help' : prog.hints && n.b < LATE_BEATS && n.late < LATE_MAX ? 'late' : 'flash';
         }
         // a missed or new note is worked out from its anchor; an anchor just stays on screen
         if (kind === 'help') kind = this.isAnchor(id) ? 'name' : 'step';
       }
-      this.card = { id, kind, t: 0, state: 'ask', lead: kind === 'flash' ? LEAD_MS : 0, peek: false };
+      const tint = prog.hints && kind === 'flash' && Math.random() < TINT_TEST;
+      this.card = { id, kind, tint, t: 0, state: 'ask', ids: group || [id], pos: 0, key: 0, lead: kind === 'flash' || kind === 'late' || group ? LEAD_MS : 0, peek: false };
       if (kind === 'intro') {
         this.play(id);
         this.say(this.path(id), `new note: press <b>${this.letter(id)}</b>`);
       } else if (kind === 'step') this.say(`Work it out from ${this.letter(this.anchorFor(id))}`, 'next line or space = step &nbsp;·&nbsp; line to line or space to space = skip');
-      else if (kind === 'flash') this.say('Watch the staff…');
+      else if (kind === 'flash' || kind === 'late') this.say('Watch the staff…');
+      else if (group) this.say(`Watch for <b>${group.length} notes</b>…`, 'then type them left to right');
       else this.say('Which note?');
     }
     reveal() { // show a flashed note again; the answer still counts, just not as a fast one
       const c = this.card;
-      if (!c || c.kind !== 'flash' || c.state !== 'ask' || c.lead > 0 || c.peek) return;
+      if (!c || (c.kind !== 'flash' && c.kind !== 'group') || c.state !== 'ask' || c.lead > 0 || c.peek) return;
       c.peek = true;
-      this.say('Which note?', 'here it is again');
+      this.ask(c, c.kind === 'group' ? 'here they are again' : 'here it is again');
     }
     press(letter) {
       const c = this.card;
       if (!c || c.state === 'good' || c.lead > 0) return;
+      if (c.kind === 'group') { this.pressGroup(c, letter); return; }
       const want = this.letter(c.id), n = noteOf(c.id);
       if (c.state === 'fix' || c.kind === 'intro') { // type the right letter to move on
         if (letter !== want) return;
@@ -716,17 +757,22 @@
       }
       const ok = letter === want;
       this.asked++; this.lastId = c.id;
-      if (c.kind === 'flash') {
+      if (c.kind === 'late') {
+        if (ok) n.late++;
+        n.b = ok ? n.b + (c.t < LATE_MS ? 1 : 0) : Math.max(0, n.b - 1);
+      }
+      if (c.kind === 'flash' && ok && !c.peek) (c.tint ? this.tinted : this.black).push(c.t);
+      if (c.kind === 'flash' && !c.tint) {
         n.r.push([ok ? 1 : 0, Math.round(c.peek ? Math.max(c.t, FAST_MS + 1) : c.t)]);
         if (n.r.length > KEEP) n.r.shift();
         prog.flash = Math.min(FLASH_MAX, Math.max(FLASH_MIN, prog.flash * (!ok ? 1.2 : c.peek ? 1.05 : 0.95)));
-        if (ok) this.times.push(c.t);
+        if (ok) this.times[c.id[0]].push(c.t);
       }
       this.play(c.id);
       if (ok) {
         this.right++; n.n++;
         this.good();
-        if (prog.groups < GROUPS.length && unlockedIds().every(id => grade(id) === 'solid')) {
+        if (prog.groups < GROUPS.length && unlockedIds().every(isSolid)) {
           this.opened += GROUPS[prog.groups].length;
           prog.groups++;
         }
@@ -737,17 +783,51 @@
       }
       saveProg();
     }
-    good(hold = 350) { this.card.state = 'good'; this.card.t2 = 0; this.card.hold = hold; this.say(`<b style="color:#7ddc5a">${this.letter(this.card.id)}</b>`); }
+    pressGroup(c, letter) {
+      const id = c.ids[c.pos], ok = letter === this.letter(id), size = c.ids.length;
+      if (!ok && c.state === 'fix') return;
+      if (ok) {
+        this.play(id);
+        c.pos++; c.key = c.t;
+        if (c.pos < size) {
+          if (c.state === 'fix') this.sayFix(c); else this.ask(c, 'left to right');
+          return;
+        }
+        if (c.state === 'fix') { this.good(1200); return; }
+      }
+      this.asked++; this.lastId = c.ids[size - 1];
+      const each = c.t / size;
+      prog.gr.push(ok && !c.peek && each <= GROUP_NOTE_MS ? 1 : 0);
+      if (prog.gr.length > GROUP_OF) prog.gr.shift();
+      prog.gflash[size] = Math.min(4000, Math.max(GROUP_FLOOR, prog.gflash[size] * (!ok ? 1.2 : c.peek ? 1.05 : 0.93)));
+      if (ok) {
+        this.right++;
+        this.gtimes.push(each);
+        this.good(500);
+        if (size < GROUP_MAX && prog.gr.filter(Boolean).length >= GROUP_NEED) { prog.gsize++; prog.gr = []; this.grown = true; }
+      } else {
+        this.redo.push({ id, at: this.asked + 3 });
+        c.state = 'fix'; c.bad = c.pos;
+        this.play(id);
+        this.sayFix(c);
+      }
+      saveProg();
+    }
+    sayFix(c) {
+      const l = this.letter(c.ids[c.pos]);
+      this.say(`They were <b>${c.ids.map(id => this.letter(id)).join(' ')}</b>`, `press <b>${l}</b> to go on`);
+    }
+    good(hold = 350) { this.card.state = 'good'; this.card.t2 = 0; this.card.hold = hold; this.say(`<b style="color:#7ddc5a">${this.card.ids.map(id => this.letter(id)).join(' ')}</b>`); }
     update(dt) {
       if (!this.card || this.stale) { this.stale = false; this.next(); return; } // fresh card after a pause
       const c = this.card;
       if (c.lead > 0) {
         c.lead -= dt;
-        if (c.lead <= 0) this.say('Which note?', 'Space shows it again');
+        if (c.lead <= 0) this.ask(c, c.kind === 'group' ? 'Space shows them again' : c.kind === 'late' ? 'can you beat the color?' : 'Space shows it again');
         return;
       }
       c.t += dt;
-      if (c.kind === 'flash' && c.state === 'ask' && c.t > prog.flash + PEEK_MS) this.reveal();
+      if (c.state === 'ask' && c.t > Math.max(this.flashMs(c), c.key) + PEEK_MS) this.reveal();
       if (c.state === 'good' && (c.t2 += dt) > c.hold) { this.next(); return; }
       // reading an explanation never eats into the round
       if (c.state === 'ask' && c.kind !== 'intro') this.left -= dt;
@@ -769,7 +849,10 @@
       ctx.font = '78px "Apple Symbols", "Noto Music", serif';
       ctx.fillText('\u{1D122}', 40, 297);
     }
-    head(id, x, color, ink, letter, r = 12) {
+    colored(c) { // is this card's note showing its color right now?
+      return prog.hints && (c.tint || c.kind === 'intro' || c.kind === 'name' || c.kind === 'step' || c.state === 'fix' || (c.kind === 'late' && c.t >= LATE_MS));
+    }
+    head(id, x, color, ink, letter, r = 12, ring = '') {
       const ctx = this.ctx, y = this.y(id), s = +id.slice(1);
       if (s <= -2 || s >= 10) {
         const ly = id[0] === 'T' ? (s < 0 ? 160 : 40) : (s < 0 ? 340 : 220);
@@ -778,8 +861,9 @@
       }
       ctx.fillStyle = color;
       ctx.beginPath(); ctx.ellipse(x, y, r, r * 0.78, 0, 0, Math.PI * 2); ctx.fill();
+      if (ring) { ctx.strokeStyle = ring; ctx.lineWidth = 3; ctx.beginPath(); ctx.ellipse(x, y, r + 4, r * 0.78 + 4, 0, 0, Math.PI * 2); ctx.stroke(); }
       if (letter) {
-        ctx.fillStyle = '#12131a'; ctx.font = `bold ${Math.round(r * 1.15)}px ui-monospace, Menlo, monospace`;
+        ctx.fillStyle = color === NOTE_COLOR.A || color === NOTE_COLOR.B ? '#fff' : '#12131a'; ctx.font = `bold ${Math.round(r * 1.15)}px ui-monospace, Menlo, monospace`;
         ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
         ctx.fillText(letter, x, y + 1);
       }
@@ -794,9 +878,11 @@
       });
       const ctx = this.ctx;
       ctx.font = '12px ui-monospace, Menlo, monospace'; ctx.textAlign = 'left'; ctx.textBaseline = 'middle';
-      [['locked', 'locked'], ['new', 'learning'], ['shaky', 'missing it'], ['slow', 'right, slow'], ['solid', 'solid']].forEach(([k, t], i) => {
-        ctx.fillStyle = GRADE_COLOR[k]; ctx.fillRect(120 + i * 124, 12, 10, 10);
-        ctx.fillStyle = '#8a8ea6'; ctx.fillText(t, 136 + i * 124, 18);
+      [['locked', 'locked'], ['new', 'learning'], ['shaky', 'missing it'], ['slow', 'right, slow'],
+        ['solid', 'solid 2.5s'], ['quick', '1.5s'], ['fast', '1.0s'], ['fluent', 'fluent 0.7s']].forEach(([k, t], i) => {
+        const x = 120 + (i % 4) * 124, y = i < 4 ? 8 : 26;
+        ctx.fillStyle = GRADE_COLOR[k]; ctx.fillRect(x, y, 10, 10);
+        ctx.fillStyle = '#8a8ea6'; ctx.fillText(t, x + 16, y + 6);
       });
     }
     render() {
@@ -806,8 +892,11 @@
       ctx.clearRect(0, 0, 760, 380);
       $('lnTime').textContent = Math.ceil(Math.max(0, this.left) / 1000) + 's';
       $('lnRight').textContent = `${this.right}/${this.asked}`;
-      $('lnFlash').textContent = (prog.flash / 1000).toFixed(2) + 's';
-      $('lnSolid').textContent = `${unlockedIds().filter(id => grade(id) === 'solid').length}/${ALL_IDS.length}`;
+      $('lnFlash').textContent = ((this.card ? this.flashMs(this.card) : prog.flash) / 1000).toFixed(2) + 's';
+      $('lnGroup').textContent = prog.gsize;
+      $('lnTreble').textContent = secs(clefMs('T'));
+      $('lnBass').textContent = secs(clefMs('B'));
+      $('lnSolid').textContent = `${unlockedIds().filter(isSolid).length}/${ALL_IDS.length}`;
       if (idle) { this.map(); return; }
       const ink = '#1b1d28';
       this.staffs(ink);
@@ -816,12 +905,17 @@
       const shown = c.state !== 'ask' || c.kind === 'intro';
       if ((c.kind === 'step' || c.state === 'fix' || c.kind === 'intro') && !this.isAnchor(c.id)) {
         const a = this.anchorFor(c.id);
-        this.head(a, 330, '#e0962a', ink, this.letter(a));
+        this.head(a, 330, prog.hints ? NOTE_COLOR[this.letter(a)] : '#e0962a', ink, this.letter(a));
       }
       if (c.lead > 0) return;
-      if (c.kind === 'flash' && c.state === 'ask' && !c.peek && c.t > prog.flash) return; // the flash is over
+      if ((c.kind === 'flash' || c.kind === 'group') && c.state === 'ask' && !c.peek && c.t > this.flashMs(c)) return; // the flash is over
       const color = c.state === 'good' ? '#5fbf3e' : c.state === 'fix' ? '#e2536b' : shown ? '#6f9bd8' : ink;
-      this.head(c.id, 430, color, ink, shown ? this.letter(c.id) : '');
+      c.ids.forEach((id, i) => { // in a missed group only the missed note is red
+        const col = c.kind === 'group' && c.state === 'fix' && i !== c.bad ? '#6f9bd8' : color;
+        const tint = this.colored(c);
+        const ring = !tint ? '' : c.state === 'good' ? '#5fbf3e' : c.state === 'fix' && (c.kind !== 'group' || i === c.bad) ? '#e2536b' : '';
+        this.head(id, 430 + (i - (c.ids.length > 2 ? 1 : 0)) * 70, tint ? NOTE_COLOR[this.letter(id)] : col, ink, shown ? this.letter(id) : '', 12, ring);
+      });
     }
   }
 
@@ -870,7 +964,9 @@
   function showMine() {
     const m = game.mode;
     $('ovKeys').innerHTML = OVKEYS[m] + (m === 'music' && prog.rounds
-      ? `<br><strong>U</strong> notes: ${prog.mine ? 'only the ones you have unlocked' : 'all of them'}` : '');
+      ? `<br><strong>U</strong> notes: ${prog.mine ? 'only the ones you have unlocked' : 'all of them'}` : '')
+      + (m === 'learn' ? `<br><strong>H</strong> color hints: ${prog.hints ? 'on, fading to black' : 'off'}` : '');
+    if (m === 'learn') document.querySelectorAll('#keysN .key b').forEach(b => { b.style.color = prog.hints ? NOTE_COLOR[b.textContent] : ''; });
   }
   function setMode(m) {
     game.mode = m;
@@ -891,6 +987,7 @@
     $('modeLearn').classList.toggle('sel', m === 'learn');
     $('wellL').width = $('wellR').width = 280; // resets the canvas state, same size for both modes
     wells.forEach(w => w.reset(0));
+    fit();
     if (!game.running) {
       Object.assign(game, { score: 0, lines: 0, level: 1, streak: 0, hits: 0, presses: 0 });
       $('ovMsg').textContent = OVMSG[m];
@@ -915,8 +1012,17 @@
     if (game.mode === 'learn') {
       const t = trainer;
       if (t.asked) { prog.rounds++; saveProg(); }
+      const b = median(t.black), c = median(t.tinted), first = prog.hist[0];
+      let cmp = '';
+      if (t.black.length && t.tinted.length) { // same known notes, with and without color
+        cmp = ` Black ${secs(b)}, color ${secs(c)}` + (first ? ` (first time: ${secs(first.b)}, ${secs(first.c)}).` : '.');
+        prog.hist = prog.hist.slice(0, 1).concat(prog.hist.slice(1).slice(-58), { b: Math.round(b), c: Math.round(c) });
+        saveProg();
+      }
       showOverlay('ROUND DONE', t.asked
-        ? `${t.right} of ${t.asked} right` + (t.times.length ? `, about ${(median(t.times) / 1000).toFixed(1)}s each` : '') + (t.opened ? `. ${t.opened} new notes unlocked!` : '.')
+        ? `${t.right} of ${t.asked} right. Treble ${secs(median(t.times.T))}, bass ${secs(median(t.times.B))} a note.`
+          + (t.gtimes.length ? ` Groups ${secs(median(t.gtimes))} a note.` : '')
+          + cmp + (t.grown ? ` Up to groups of ${prog.gsize}!` : '') + (t.opened ? ` ${t.opened} new notes unlocked!` : '')
         : 'No notes answered.', 'play again');
       return;
     }
@@ -957,6 +1063,7 @@
       setMode(e.code === 'Tab' ? MODES[(MODES.indexOf(game.mode) + 1) % 3] : MODES[e.code.slice(5) - 1]);
       return;
     }
+    if (!game.running && game.mode === 'learn' && e.code === 'KeyH') { prog.hints = !prog.hints; saveProg(); showMine(); return; }
     if (!game.running && game.mode === 'music' && e.code === 'KeyU' && prog.rounds) {
       prog.mine = !prog.mine; saveProg(); setMode('music');
       return;
@@ -1008,7 +1115,7 @@
   });
 
   const fit = () => {
-    document.querySelector('.stage').style.zoom = Math.min(1, innerWidth / 800, innerHeight / 680);
+    document.querySelector('.stage').style.zoom = Math.min(1, innerWidth / 800, innerHeight / (game.mode === 'learn' ? 750 : 680));
   };
   addEventListener('resize', fit); fit();
 
