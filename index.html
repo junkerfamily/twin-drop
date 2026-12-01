@@ -139,7 +139,7 @@
         <button id="modeLearn" tabindex="-1"><b>3</b> Learn notes</button>
       </div>
       <p id="ovKeys"></p>
-      <p>Press <strong>Space</strong> to <span id="ovAction">start</span></p>
+      <div class="modes"><button id="ovStart" class="sel" tabindex="-1">Space or click to <span id="ovAction">start</span></button></div>
     </div>
   </div>
 </div>
@@ -948,9 +948,7 @@
     if (e.metaKey || e.ctrlKey || e.altKey) return;
     if (e.code === 'Space' || e.code === 'Enter') {
       e.preventDefault();
-      if (!game.running) start();
-      else if (game.paused) { game.paused = false; $('overlay').classList.add('hidden'); }
-      else if (game.mode === 'learn') trainer.reveal();
+      if (!e.repeat && !go() && game.mode === 'learn') trainer.reveal();
       return;
     }
     const MODES = ['blocks', 'music', 'learn'];
@@ -1014,9 +1012,20 @@
   };
   addEventListener('resize', fit); fit();
 
-  const pick = m => e => { e.preventDefault(); if (!game.running) setMode(m); };
+  // Inside the portfolio's viewer (an iframe) keys only arrive once this frame has focus, so any
+  // click takes it. Buttons then give focus up, so Space reaches the game and not the button.
+  const grab = () => { document.activeElement?.blur?.(); window.focus(); };
+  const pick = m => () => { if (!game.running) setMode(m); grab(); };
+  const go = () => {
+    if (!game.running) start();
+    else if (game.paused) { game.paused = false; $('overlay').classList.add('hidden'); }
+    else return false;
+    return true;
+  };
+  addEventListener('pointerdown', () => window.focus());
+  $('ovStart').addEventListener('click', () => { go(); grab(); });
+  grab();
   for (const [id, m] of [['modeBlocks', 'blocks'], ['modeMusic', 'music'], ['modeLearn', 'learn']]) {
-    $(id).addEventListener('mousedown', e => e.preventDefault()); // keep focus off buttons so Space still starts
     $(id).addEventListener('click', pick(m));
   }
   let saved = 'blocks';
